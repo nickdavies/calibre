@@ -306,6 +306,7 @@ class Handler:
                 prefer_basic_auth=prefer_basic_auth,
                 ban_time_in_minutes=opts.ban_for,
                 ban_after=opts.ban_after,
+                auth_header=opts.auth_header,
             )
         # Endpoints that do their own authentication use this for its ban list
         ctx.auth_controller = self.auth_controller

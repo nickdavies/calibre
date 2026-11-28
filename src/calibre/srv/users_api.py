@@ -20,7 +20,7 @@ def change_pw(ctx: Context, rd: RequestData) -> str:
     user = rd.username or None
     if user is None:
         raise HTTPForbidden('Anonymous users are not allowed to change passwords')
-    if not ctx.user_manager.is_allowed_to_change_password_via_http(user):
+    if not ctx.user_manager.is_allowed_to_change_password_via_http(user) or ctx.user_manager.is_proxy_auth_only(user):
         raise HTTPForbidden(f'The user {user} is not allowed to change passwords')
     try:
         pw = json.loads(rd.request_body_file.read())

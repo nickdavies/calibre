@@ -2,6 +2,7 @@
 # License: GPLv3 Copyright: 2015, Kovid Goyal <kovid at kovidgoyal.net>
 
 import http.client
+import json
 import os
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from calibre.constants import ismacos
 from calibre.ptempfile import TemporaryDirectory
 from calibre.srv.errors import HTTPForbidden
 from calibre.srv.routes import Router, endpoint
-from calibre.srv.tests.base import BaseTest, TestServer
+from calibre.srv.tests.base import BaseTest, LibraryBaseTest, TestServer
 from polyglot.binary import as_base64_bytes, as_hex_unicode
 
 if TYPE_CHECKING:
@@ -58,18 +59,29 @@ def android_user(ctx: Context, data: RequestData) -> str:
     return f'user:{data.username}'
 
 
-def router(prefer_basic_auth: bool = False, ban_for: float = 0, ban_after: int = 5) -> Router:
+@endpoint('/whoami', auth_required=True)
+def whoami(ctx: Context, data: RequestData) -> str:
+    return f'user:{data.username}'
+
+
+class Credentials(dict[str, str]):
+    def has_user(self, username: str) -> bool:
+        return username in self
+
+
+def router(prefer_basic_auth: bool = False, ban_for: float = 0, ban_after: int = 5, auth_header: str | None = None) -> Router:
     from calibre.srv.auth import AuthController
 
     return Router(
         globals().values(),
         auth_controller=AuthController(
-            {'testuser': 'testpw', '!@#$%^&*()-=_+': '!@#$%^&*()-=_+', 'unicode': UNICODE_PW, 'latin': LATIN_PW},
+            Credentials({'testuser': 'testpw', '!@#$%^&*()-=_+': '!@#$%^&*()-=_+', 'unicode': UNICODE_PW, 'latin': LATIN_PW}),
             ban_time_in_minutes=ban_for,
             ban_after=ban_after,
             prefer_basic_auth=prefer_basic_auth,
             realm=REALM,
             max_age_seconds=1,
+            auth_header=auth_header,
         ),
     )
 
@@ -541,3 +553,120 @@ class TestAuth(BaseTest):
             creds['testuser'] = 'testpw'
 
     # }}}
+
+    def test_header_auth(self) -> None:  # {{{
+        "Test logging in users named in a header by a trusted proxy"
+        r = router(prefer_basic_auth=True, auth_header='remote-user')
+
+        def request(server: TestServer, path: str = '/whoami', **headers: str) -> tuple[int, bytes, str | None]:
+            conn = server.connect()
+            conn.request('GET', path, headers=headers)
+            res = conn.getresponse()
+            return res.status, res.read(), res.getheader('Set-Cookie')
+
+        basic = 'Basic ' + as_base64_bytes('testuser:testpw').decode('ascii')
+        with TestServer(r.dispatch, trusted_proxies='127.0.0.1,::1') as server:
+            self.ae(request(server, **{'Remote-User': 'testuser'})[:2], (http.client.OK, b'user:testuser'))
+            self.ae(request(server, **{'REMOTE-USER': 'latin'})[:2], (http.client.OK, b'user:latin'))
+            # The header takes precedence over any password
+            self.ae(request(server, **{'Remote-User': 'latin', 'Authorization': basic})[:2], (http.client.OK, b'user:latin'))
+            # Users the proxy names must exist, with no fallback to password auth
+            self.ae(request(server, **{'Remote-User': 'nobody'})[0], http.client.FORBIDDEN)
+            self.ae(request(server, **{'Remote-User': 'nobody', 'Authorization': basic})[0], http.client.FORBIDDEN)
+            # Without the header, users log in with a password as normal
+            self.ae(request(server)[0], http.client.UNAUTHORIZED)
+            self.ae(request(server, Authorization=basic)[:2], (http.client.OK, b'user:testuser'))
+            # The proxy authenticates every request, so no cookie is needed for downloads
+            status, body, cookie = request(server, '/android-user', **{'Remote-User': 'testuser'})
+            self.ae((status, body, cookie), (http.client.OK, b'user:testuser', None))
+            # More than one header is ambiguous, so is refused, even if one is empty
+            for values in (('testuser', 'latin'), ('testuser', ''), ('', 'testuser')):
+                conn = server.connect()
+                conn.putrequest('GET', '/whoami')
+                for v in values:
+                    conn.putheader('Remote-User', v)
+                conn.putheader('Authorization', basic)
+                conn.endheaders()
+                res = conn.getresponse()
+                res.read()
+                self.ae(res.status, http.client.BAD_REQUEST, repr(values))
+
+        # The header is ignored from anything but a trusted proxy
+        with TestServer(r.dispatch) as server:
+            self.ae(request(server, **{'Remote-User': 'testuser'})[0], http.client.UNAUTHORIZED)
+            self.ae(request(server, **{'Remote-User': 'latin', 'Authorization': basic})[:2], (http.client.OK, b'user:testuser'))
+
+    # }}}
+
+    def test_proxy_auth_only_users(self) -> None:  # {{{
+        "Test users that can only be logged in by a trusted proxy"
+        from calibre.srv.auth import AuthController
+        from calibre.srv.users import UserManager
+
+        with TemporaryDirectory() as tdir:
+            m = UserManager(os.path.join(tdir, 'users.sqlite'))
+            ac = AuthController(m, prefer_basic_auth=True)
+            m.add_user('p', None, proxy_auth_only=True)
+            self.assertRaises(ValueError, m.add_user, 'q', None)
+            self.assertTrue(m.has_user('p'))
+            self.assertIsNotNone(m.validate_username('p'))
+            self.assertTrue(m.is_proxy_auth_only('p'))
+            stored = m.user_data['p']['pw']
+            self.assertGreater(len(stored), 20)
+            self.assertIsNone(m.get('p'))
+            self.assertFalse(ac.check('p', stored))
+            # Saving all users, as the GUI does, keeps the restriction
+            m.user_data = m.user_data
+            self.assertTrue(m.is_proxy_auth_only('p'))
+
+            m.add_user('a', 'known')
+            self.assertTrue(ac.check('a', 'known'))
+            m.set_proxy_auth_only('a')
+            self.assertIsNone(m.get('a'))
+            self.assertFalse(ac.check('a', 'known'))
+            # No known password can be set while restricted
+            self.assertRaises(ValueError, m.change_password, 'a', 'known')
+            # The known password no longer works once the restriction is lifted
+            m.set_proxy_auth_only('a', False)
+            self.assertFalse(ac.check('a', 'known'))
+            self.assertNotIn(m.get('a'), (None, 'known'))
+            m.change_password('a', 'new')
+            self.assertTrue(ac.check('a', 'new'))
+            m.conn.close()
+
+    # }}}
+
+    def test_header_names(self) -> None:  # {{{
+        from calibre.srv.auth import is_valid_header_name
+
+        for name in ('Remote-User', 'x-remote-user', 'X_User'):
+            self.assertTrue(is_valid_header_name(name), name)
+        for name in ('', 'Remote-User ', ' Remote-User', 'Remote User', 'Remote-User:', 'Rémote'):
+            self.assertFalse(is_valid_header_name(name), repr(name))
+
+    # }}}
+
+
+class ProxyAuthTest(LibraryBaseTest):
+    def test_proxy_auth_only_server(self) -> None:
+        "Test that users that can only be logged in by a trusted proxy have no other way in"
+        from hashlib import md5
+
+        from calibre.srv.tests.ajax import make_request
+
+        with self.create_server(auth=True, auth_mode='basic', trusted_proxies='127.0.0.1,::1', auth_header='Remote-User') as server:
+            ctx = server.handler.ctx
+            assert ctx is not None
+            um = ctx.user_manager
+            um.add_user('p', None, proxy_auth_only=True)
+            pw = um.user_data['p']['pw']
+            conn = server.connect()
+            self.ae(make_request(conn, '/library-info', headers={'Remote-User': 'p'})[0].status, http.client.OK)
+            self.ae(make_request(conn, '/library-info', username='p', password=pw)[0].status, http.client.UNAUTHORIZED)
+            for key in (md5(pw.encode('utf-8')).hexdigest(), md5(b'').hexdigest()):
+                r = make_request(conn, '/users/auth', headers={'X-Auth-User': 'p', 'X-Auth-Key': key}, prefix='/kosync')[0]
+                self.ae(r.status, http.client.UNAUTHORIZED)
+            body = json.dumps({'oldpw': pw, 'newpw': 'new'}).encode('utf-8')
+            r = make_request(conn, '/change-pw', headers={'Remote-User': 'p'}, prefix='/users', method='POST', data=body)[0]
+            self.ae(r.status, http.client.FORBIDDEN)
+            self.assertTrue(um.is_proxy_auth_only('p'))

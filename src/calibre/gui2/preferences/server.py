@@ -46,12 +46,13 @@ from calibre.constants import isportable, iswindows
 from calibre.gui2 import choose_files, choose_save_file, config, error_dialog, gprefs, info_dialog, open_url, qapplication_or_fail, warning_dialog
 from calibre.gui2.preferences import AbortCommit, ConfigWidgetBase, test_widget
 from calibre.gui2.widgets import HistoryLineEdit
+from calibre.srv.auth import is_valid_header_name
 from calibre.srv.code import custom_list_template as default_custom_list_template
 from calibre.srv.embedded import custom_list_template, search_the_net_urls
 from calibre.srv.library_broker import load_gui_libraries
 from calibre.srv.loop import parse_trusted_ips
 from calibre.srv.opts import change_settings, options, server_config
-from calibre.srv.users import UserManager, create_user_data, validate_password, validate_username
+from calibre.srv.users import UserManager, create_user_data, random_password, validate_password, validate_username
 from calibre.utils.icu import primary_sort_key
 from calibre.utils.localization import _, ngettext
 from calibre.utils.shared_file import share_open
@@ -768,6 +769,17 @@ class User(QWidget):
         cpw.setToolTip(_('If enabled, allows the user to change their own password via the web interface'))
         cpw.stateChanged.connect(self.cpw_changed)
         l.addWidget(cpw)
+        self.pao_text = _('Only allow {} to be logged in by a trusted reverse proxy')
+        self.pao = pao = QCheckBox(self)
+        pao.setToolTip(
+            _(
+                'If enabled, the user cannot log in with a password, only by a trusted reverse proxy that names them in the'
+                ' authentication header set in the Advanced tab. The password is replaced by a random one, so a new password'
+                ' must be set if this is disabled later.'
+            )
+        )
+        pao.stateChanged.connect(self.pao_changed)
+        l.addWidget(pao)
         self.access_label = la = QLabel(self)
         l.addWidget(la), la.setWordWrap(True)
         self.cpb = b = QPushButton(_('Change &password'))
@@ -797,6 +809,16 @@ class User(QWidget):
         assert self.user_data is not None
         assert self.username is not None
         self.user_data[self.username]['allow_change_password_via_http'] = bool(self.cpw.isChecked())
+        self.changed_signal.emit()
+
+    def pao_changed(self) -> None:
+        assert self.user_data is not None
+        assert self.username is not None
+        ud = self.user_data[self.username]
+        ud['proxy_auth_only'] = bool(self.pao.isChecked())
+        if ud['proxy_auth_only']:
+            ud['pw'] = random_password()
+        self.cpb.setEnabled(not ud['proxy_auth_only'])
         self.changed_signal.emit()
 
     def update_restriction(self) -> None:
@@ -846,12 +868,19 @@ class User(QWidget):
                 self.cpw.setChecked(bool(user_data[username].get('allow_change_password_via_http'))),
             )
             self.cpw.blockSignals(False)
+            self.pao.setText(self.pao_text.format(username))
+            self.pao.setVisible(True)
+            self.pao.blockSignals(True)
+            self.pao.setChecked(bool(user_data[username].get('proxy_auth_only')))
+            self.pao.blockSignals(False)
+            self.cpb.setEnabled(not self.pao.isChecked())
             self.access_label.setVisible(True)
             self.restrict_button.setVisible(True)
             self.update_restriction()
         else:
             self.rw.setVisible(False)
             self.cpw.setVisible(False)
+            self.pao.setVisible(False)
             self.access_label.setVisible(False)
             self.restrict_button.setVisible(False)
 
@@ -1505,6 +1534,19 @@ class ConfigWidget(ConfigWidgetBase):
                 except Exception as e:
                     error_dialog(self, title, str(e), show=True)
                     return False
+        if settings['auth_header'] and not (settings['auth'] and settings['trusted_proxies']):
+            error_dialog(
+                self,
+                _('Invalid authentication header'),
+                _('The authentication header of a reverse proxy requires password based authentication and the trusted reverse proxies to be set.'),
+                show=True,
+            )
+            return False
+        if settings['auth_header'] and not is_valid_header_name(settings['auth_header']):
+            error_dialog(
+                self, _('Invalid authentication header'), _('{} is not a valid HTTP header name').format(settings['auth_header']), show=True
+            )
+            return False
 
         if not self.custom_list_tab.commit():
             return False

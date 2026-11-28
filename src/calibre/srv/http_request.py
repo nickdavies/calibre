@@ -311,6 +311,7 @@ class HTTPRequest(Connection):
         self.forwarded_for: str | bytes | None = None
         self.client_addr: str | None = self.remote_addr
         self.client_is_trusted_ip = self.is_trusted_ip
+        self.is_trusted_proxy = self.parsed_remote_addr is not None and is_ip_trusted(self.parsed_remote_addr, parsed_trusted_ips(self.opts.trusted_proxies))
         self.request_original_uri: bytes | None = None
 
     def read(self, buf: IO[bytes], endpos: int) -> bool:

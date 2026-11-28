@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 from calibre import as_unicode
 from calibre.constants import is_running_from_develop, ismacos, iswindows
 from calibre.db.legacy import LibraryDatabase
+from calibre.srv.auth import is_valid_header_name
 from calibre.srv.bonjour import BonJour
 from calibre.srv.handler import Handler
 from calibre.srv.http_response import create_http_handler
@@ -259,6 +260,10 @@ def main(args: list[str] = sys.argv) -> None:
         raise SystemExit('The --log option must point to a file, not a directory')
     if opts.access_log and os.path.isdir(opts.access_log):
         raise SystemExit('The --access-log option must point to a file, not a directory')
+    if opts.auth_header and not (opts.auth and opts.trusted_proxies):
+        raise SystemExit('The --auth-header option requires --enable-auth and --trusted-proxies')
+    if opts.auth_header and not is_valid_header_name(opts.auth_header):
+        raise SystemExit(f'{opts.auth_header!r} is not a valid HTTP header name')
     try:
         server = Server(libraries, opts)
     except BadIPSpec as e:

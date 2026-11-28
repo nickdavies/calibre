@@ -4,6 +4,7 @@
 import http.client
 import os
 import random
+import re
 import struct
 from base64 import standard_b64decode
 from collections import OrderedDict
@@ -13,7 +14,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Protocol
 
 from calibre.srv.errors import HTTPAuthRequired, HTTPForbidden, HTTPSimpleResponse
-from calibre.srv.http_request import parse_uri
+from calibre.srv.http_request import normalize_header_name, parse_uri
 from calibre.srv.users import normalize_password
 from calibre.srv.utils import encode_path, header_as_str, parse_http_dict
 from calibre.utils.monotonic import monotonic
@@ -27,12 +28,18 @@ if TYPE_CHECKING:
 
 class UserCredentials(Protocol):
     def get(self, username: str, /) -> str | None:
-        "Return the password for the specified user or None if no such user exists"
+        "Return the password for the specified user or None if no such user exists or the user cannot log in with a password"
         ...
+
+    def has_user(self, username: str, /) -> bool: ...
 
 
 MAX_AGE_SECONDS = 3600
 nonce_counter, nonce_counter_lock = 0, Lock()
+
+
+def is_valid_header_name(name: str) -> bool:
+    return re.fullmatch(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+", name) is not None
 
 
 class BanList:
@@ -278,8 +285,10 @@ class AuthController:
         log: Log | None = None,
         ban_time_in_minutes: float = 0,
         ban_after: int = 5,
+        auth_header: str | None = None,
     ) -> None:
         self.user_credentials, self.prefer_basic_auth = user_credentials, prefer_basic_auth
+        self.auth_header = normalize_header_name(auth_header) if auth_header else None
         self.ban_list = BanList(ban_time_in_minutes=ban_time_in_minutes, max_failures_before_ban=ban_after)
         self.log = log
         self.secret = as_hex_unicode(os.urandom(random.randint(20, 30)))
@@ -295,6 +304,13 @@ class AuthController:
         return pw and uc.get(un) == normalize_password(pw)
 
     def __call__(self, data: RequestData, endpoint: RouteFunction) -> None:
+        if self.auth_header and data.is_trusted_proxy:
+            usernames = data.inheaders.get(self.auth_header, all=True)
+            if len(usernames) > 1:
+                raise HTTPSimpleResponse(http.client.BAD_REQUEST, f'Multiple {self.auth_header} headers')
+            if usernames and usernames[0]:
+                self.do_header_auth(data, usernames[0])
+                return
         path = encode_path(*data.path)
         if endpoint.android_workaround:
             username = self.validate_android_cookie(path, data.cookies.get(self.ANDROID_COOKIE))
@@ -341,6 +357,15 @@ class AuthController:
         if realm is None or not validate_nonce(self.key_order, nonce, realm, self.secret) or is_nonce_stale(nonce, self.max_age_seconds):
             return None
         return username
+
+    def do_header_auth(self, data: RequestData, username: str | bytes) -> None:
+        # No fallback to password auth, the proxy has already decided who the user is
+        uc = self.user_credentials
+        assert uc is not None
+        if not isinstance(username, str) or not uc.has_user(username):
+            log = f'Unknown user in the {self.auth_header} header from: {data.remote_addr}'
+            raise HTTPForbidden(f'The user {header_as_str(username)!r} does not exist', log=log)
+        data.username = username
 
     def do_http_auth(self, data: RequestData, endpoint: RouteFunction) -> None:
         ban_key = data.remote_addr

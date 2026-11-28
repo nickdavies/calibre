@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         local_write: bool
         trusted_ips: str | None
         trusted_proxies: str | None
+        auth_header: str | None
         userdb: str | None
         auth_mode: str
         ban_for: int
@@ -241,6 +242,19 @@ raw_options = (
         ' forwarded by a proxy are only allowed to make changes without authentication if both'
         ' the proxy and the client are allowed to.'
     ),
+    _('Header in which a trusted reverse proxy names the logged in user'),
+    'auth_header',
+    None,
+    _(
+        'If a trusted reverse proxy authenticates users itself, set this to the name of the'
+        ' HTTP header in which it sends the username, for example: Remote-User. Requests'
+        ' from the trusted reverse proxies that have this header are logged in as the named'
+        ' user, without a password. Requests without it use password authentication as normal.'
+        ' User accounts can be restricted to only be logged in this way. Requires password'
+        ' based authentication and the trusted reverse proxies to be set. The proxy must'
+        ' remove this header from any request it does not authenticate, otherwise anyone'
+        ' can log in as any user.'
+    ),
     _('Path to user database'),
     'userdb',
     None,
@@ -340,6 +354,7 @@ class Options:
     local_write: bool
     trusted_ips: str | None
     trusted_proxies: str | None
+    auth_header: str | None
     userdb: str | None
     auth_mode: str
     ban_for: int

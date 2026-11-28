@@ -318,6 +318,7 @@ class RequestData:  # {{{
         remote_addr: str | None,
         remote_port: int | None,
         is_trusted_ip: bool,
+        is_trusted_proxy: bool,
         translator_cache: TranslatorCache,
         tdir: str,
         forwarded_for: str | bytes | None,
@@ -347,6 +348,7 @@ class RequestData:  # {{{
         )
 
         self.remote_addr, self.remote_port, self.is_trusted_ip = remote_addr, remote_port, is_trusted_ip
+        self.is_trusted_proxy = is_trusted_proxy
         self.forwarded_for = forwarded_for
         self.request_original_uri = request_original_uri
         self.opts = opts
@@ -578,6 +580,7 @@ class HTTPConnection(HTTPRequest):
             self.client_addr,
             self.remote_port,
             self.client_is_trusted_ip,
+            self.is_trusted_proxy,
             cast('TranslatorCache', self.translator_cache),
             self.tdir,
             self.forwarded_for,

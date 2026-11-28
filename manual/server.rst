@@ -471,6 +471,33 @@ That's all, you will now be able to access the calibre Content server under the 
     is faster. To do so, pass the ``--auth-mode=basic`` option to
     ``calibre-server``.
 
+Logging in users with the reverse proxy
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+If your reverse proxy authenticates users itself, for example with single
+sign-on, it can tell the calibre server who the user is in an HTTP header,
+so that users do not have to log in twice::
+
+    calibre-server --enable-auth --trusted-proxies 127.0.0.1 --auth-header Remote-User
+
+Requests from the trusted proxies that have the header are logged in as the
+user it names, who must have an account in the calibre server. Other requests
+use password authentication as normal, so that, for example, e-book reader
+apps can still log in with a password. Accounts that should only be used via
+the proxy can be created with::
+
+    calibre-server --manage-users -- add --proxy-auth-only username
+
+Such accounts have no usable password, so they cannot log in to the server
+directly, nor via KOReader sync.
+
+.. warning::
+
+    The proxy must remove the header from every request it does not
+    authenticate itself, and the calibre server must not be reachable by
+    anything else from the addresses of the trusted proxies. Otherwise,
+    anyone can log in as any user by sending the header.
+
 .. _calibre user forums: https://www.mobileread.com/forums/forumdisplay.php?f=166
 
 

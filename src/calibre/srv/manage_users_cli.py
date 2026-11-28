@@ -32,16 +32,24 @@ is not specified on the command line, it will be read from STDIN.
 ''',
     )
     p.add_option('--readonly', action='store_true', default=False, help=_('Give this user only read access'))
+    p.add_option(
+        '--proxy-auth-only',
+        action='store_true',
+        default=False,
+        help=_('Only allow this user to be logged in by a trusted reverse proxy, see the --auth-header option. No password is needed.'),
+    )
     opts, args = p.parse_args(['calibre-server'] + list(args))
     if len(args) < 2:
         p.print_help()
         raise SystemExit(_('username is required'))
     username = args[1]
-    if len(args) > 2:
+    if opts.proxy_auth_only:
+        pw = None
+    elif len(args) > 2:
         pw = args[2]
     else:
         pw = sys.stdin.read()
-    user_manager.add_user(username, pw, readonly=opts.readonly)
+    user_manager.add_user(username, pw, readonly=opts.readonly, proxy_auth_only=opts.proxy_auth_only)
 
 
 def remove(user_manager: UserManager, args: Sequence[str]) -> None:
@@ -132,6 +140,36 @@ changes, toggle flips the value and show prints out the current value. \
     else:
         raise SystemExit(f'{op} is an unknown operation')
     user_manager.set_readonly(username, val)
+
+
+def change_proxy_auth_only(user_manager: UserManager, args: Sequence[str]) -> None:
+    p = create_subcommand_parser(
+        'proxy_auth_only',
+        _('username set|reset|toggle|show')
+        + '\n\n'
+        + '''\
+Restrict the specified user account to only be logged in by a trusted reverse proxy, see the --auth-header \
+option. The value of set restricts the account and gives it a random password, reset allows it to log in \
+with a password again, after one is set with chpass, toggle flips the value and show prints out the current value. \
+''',
+    )
+    opts, args = p.parse_args(['calibre-server'] + list(args))
+    if len(args) < 3:
+        p.print_help()
+        raise SystemExit(_('username and operation are required'))
+    username, op = args[1], args[2]
+    if op == 'toggle':
+        val = not user_manager.is_proxy_auth_only(username)
+    elif op == 'set':
+        val = True
+    elif op == 'reset':
+        val = False
+    elif op == 'show':
+        print('set' if user_manager.is_proxy_auth_only(username) else 'reset', end='')
+        return
+    else:
+        raise SystemExit(f'{op} is an unknown operation')
+    user_manager.set_proxy_auth_only(username, val)
 
 
 def change_libraries(user_manager: UserManager, args: Sequence[str]) -> None:
@@ -249,13 +287,15 @@ def main(user_manager: UserManager, args: Sequence[str]) -> None:
         return change_readonly(user_manager, rest)
     if q == 'change_set_password':
         return change_set_password(user_manager, rest)
+    if q == 'proxy_auth_only':
+        return change_proxy_auth_only(user_manager, rest)
     if q == 'libraries':
         return change_libraries(user_manager, rest)
     if q != 'help':
         print(_('Unknown command: {}').format(q), file=sys.stderr)
         print()
     print(_('Manage the user accounts for calibre-server. Available commands are:'))
-    print('add, remove, chpass, list, readonly, change_set_password')
+    print('add, remove, chpass, list, readonly, change_set_password, proxy_auth_only')
     print(_('Use {} for help on individual commands').format('calibre-server --manage-users -- command -h'))
     raise SystemExit(1)
 
@@ -355,11 +395,17 @@ def manage_users_cli(path: str | None = None, args: Sequence[str] = ()) -> None:
         prints(_('User %s successfully removed!') % un)
 
     def change_password(username: str) -> None:
+        if m.is_proxy_auth_only(username):
+            prints(_('{} can only be logged in by a trusted reverse proxy, so cannot have a password').format(username))
+            return
         pw = get_pass(username)
         m.change_password(username, pw)
         prints(_('Password for %s successfully changed!') % username)
 
     def show_password(username: str) -> None:
+        if m.is_proxy_auth_only(username):
+            prints(_('{} can only be logged in by a trusted reverse proxy and has no password').format(username))
+            return
         pw = m.get(username)
         prints(_('Current password for {0} is: {1}').format(username, pw))
 
@@ -380,6 +426,15 @@ def manage_users_cli(path: str | None = None, args: Sequence[str] = ()) -> None:
             q = _('Allow {} to change their own password via the web')
         if get_input(q.format(username) + '? [y/n]:').lower() == 'y':
             m.set_allowed_to_change_password_via_http(username, not allowed)
+
+    def change_proxy_auth_only(username: str) -> None:
+        proxy_auth_only = m.is_proxy_auth_only(username)
+        if proxy_auth_only:
+            if get_input(_('Allow {} to log in with a password').format(username) + '? [y/n]:').lower() == 'y':
+                m.set_proxy_auth_only(username, False)
+                change_password(username)
+        elif get_input(_('Only allow {} to be logged in by a trusted reverse proxy').format(username) + '? [y/n]:').lower() == 'y':
+            m.set_proxy_auth_only(username, True)
 
     def change_restriction(username: str) -> None:
         r = m.restrictions(username)
@@ -458,12 +513,13 @@ def manage_users_cli(path: str | None = None, args: Sequence[str] = ()) -> None:
                 _('Change read/write permission for {}').format(username),
                 _('Change the libraries {} is allowed to access').format(username),
                 _('Change if {} is allowed to set their own password').format(username),
+                _('Change if {} can only be logged in by a trusted reverse proxy').format(username),
                 _('Cancel'),
             ],
             banner='\n' + _('{0} has {1} access').format(username, _('readonly') if m.is_readonly(username) else _('read-write')),
         )
         print()
-        if c > 4:
+        if c > 5:
             actions.append(toplevel)
             return
         {
@@ -472,6 +528,7 @@ def manage_users_cli(path: str | None = None, args: Sequence[str] = ()) -> None:
             2: change_readonly,
             3: change_restriction,
             4: change_set_password,
+            5: change_proxy_auth_only,
         }[c](username)
         actions.append(lambda: edit_user(username=username))
 

@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import secrets
 import unicodedata
 from functools import lru_cache
 from threading import RLock
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
         restriction: Restriction
         readonly: bool
         allow_change_password_via_http: bool
+        proxy_auth_only: bool
 
 
 def as_json(data: object) -> str:
@@ -94,6 +96,10 @@ def validate_password(pw: str) -> str | None:
         return _('The password must not contain control characters, line breaks or invisible formatting characters')
 
 
+def random_password() -> str:
+    return secrets.token_urlsafe(32)
+
+
 def create_user_data(pw: str, readonly: bool = False, restriction: str | None = None, misc_data: str = '{}') -> UserData:
     misc_data = json.loads(misc_data)
     return {
@@ -101,6 +107,7 @@ def create_user_data(pw: str, readonly: bool = False, restriction: str | None = 
         'restriction': parse_restriction(restriction or '{}').copy(),
         'readonly': readonly,
         'allow_change_password_via_http': bool(misc_data.get('allow_change_password_via_http', True)),
+        'proxy_auth_only': bool(misc_data.get('proxy_auth_only', False)),
     }
 
 
@@ -242,13 +249,14 @@ class UserManager:
             c.execute('UPDATE users SET session_data=? WHERE name=?', (data, username))
 
     def get(self, username: str | None) -> str | None:
-        "Get password for user, or None if user does not exist"
+        "Get password for user, or None if user does not exist or can only be logged in by a reverse proxy"
         with self.lock:
-            for (pw,) in self.conn.cursor().execute('SELECT pw FROM users WHERE name=?', (username,)):
-                return pw
+            for pw, misc_data in self.conn.cursor().execute('SELECT pw,misc_data FROM users WHERE name=?', (username,)):
+                return None if json.loads(misc_data).get('proxy_auth_only') else pw
 
     def has_user(self, username: str | None) -> bool:
-        return self.get(username) is not None
+        with self.lock:
+            return self.conn.cursor().execute('SELECT 1 FROM users WHERE name=?', (username,)).fetchone() is not None
 
     def validate_username(self, username: str) -> str | None:
         if self.has_user(username):
@@ -259,14 +267,25 @@ class UserManager:
         return validate_password(pw)
 
     def add_user(
-        self, username: str, pw: str, restriction: Restriction | None = None, readonly: bool = False, allow_change_password_via_http: bool = True
+        self,
+        username: str,
+        pw: str | None,
+        restriction: Restriction | None = None,
+        readonly: bool = False,
+        allow_change_password_via_http: bool = True,
+        proxy_auth_only: bool = False,
     ) -> None:
+        "Users that can only be logged in by a reverse proxy get a random password, pw is ignored"
+        if proxy_auth_only:
+            pw = random_password()
+        elif pw is None:
+            raise ValueError(_('A password is required'))
         with self.lock:
             msg = self.validate_username(username) or self.validate_password(pw)
             if msg is not None:
                 raise ValueError(msg)
             restriction = restriction or {}
-            misc_data = {'allow_change_password_via_http': allow_change_password_via_http}
+            misc_data = {'allow_change_password_via_http': allow_change_password_via_http, 'proxy_auth_only': proxy_auth_only}
             self.conn.cursor().execute(
                 'INSERT INTO users (name, pw, restriction, readonly, misc_data) VALUES (?, ?, ?, ?, ?)',
                 (username, normalize_password(pw), serialize_restriction(restriction), ('y' if readonly else 'n'), json.dumps(misc_data)),
@@ -300,7 +319,10 @@ class UserManager:
             for name, data in users.items():
                 res = serialize_restriction(data['restriction'])
                 pw = normalize_password(data['pw'])
-                misc_data = json.dumps({'allow_change_password_via_http': bool(data.get('allow_change_password_via_http', True))})
+                misc_data = json.dumps({
+                    'allow_change_password_via_http': bool(data.get('allow_change_password_via_http', True)),
+                    'proxy_auth_only': bool(data.get('proxy_auth_only', False)),
+                })
                 r = 'y' if data['readonly'] else 'n'
                 c.execute(
                     'INSERT INTO USERS (name, pw, restriction, readonly, misc_data) VALUES (?, ?, ?, ?, ?) '
@@ -324,6 +346,8 @@ class UserManager:
 
     def change_password(self, username: str, pw: str) -> None:
         with self.lock:
+            if self.is_proxy_auth_only(username):
+                raise ValueError(_('{} can only be logged in by a trusted reverse proxy, so cannot have a password').format(username))
             msg = self.validate_password(pw)
             if msg is not None:
                 raise ValueError(msg)
@@ -375,6 +399,20 @@ class UserManager:
             md = self.misc_data(username)
             md['allow_change_password_via_http'] = allow
             self.conn.cursor().execute('UPDATE users SET misc_data=? WHERE name=?', (json.dumps(md), username))
+
+    def is_proxy_auth_only(self, username: str) -> bool:
+        return bool(self.misc_data(username).get('proxy_auth_only', False))
+
+    def set_proxy_auth_only(self, username: str, value: bool = True) -> None:
+        "The password is randomized, so that no known password works if the user is later allowed to log in with one"
+        with self.lock:
+            md = self.misc_data(username)
+            md['proxy_auth_only'] = value
+            with self.conn:
+                c = self.conn.cursor()
+                if value:
+                    c.execute('UPDATE users SET pw=? WHERE name=?', (random_password(), username))
+                c.execute('UPDATE users SET misc_data=? WHERE name=?', (json.dumps(md), username))
 
     @property
     def kosync_in_use(self) -> bool:
