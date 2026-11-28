@@ -448,6 +448,24 @@ That's all, you will now be able to access the calibre Content server under the 
 
 .. note::
 
+    Behind a reverse proxy, every request appears to come from the address of
+    the proxy, so banning IP addresses with repeated login failures would ban
+    everyone at once. To have the server use the address of the client
+    instead, tell it the address of the proxy, with
+    ``--trusted-proxies 127.0.0.1``, and have the proxy set the
+    ``X-Forwarded-For`` header. For nginx, put this in the same ``location``
+    block as ``proxy_pass``::
+
+        proxy_set_header X-Forwarded-For $remote_addr;
+
+    nginx ignores ``proxy_set_header`` directives from enclosing blocks in any
+    ``location`` that has its own, and then passes on the ``X-Forwarded-For``
+    header the client sent, which lets clients claim any address. To check,
+    send a request with a made up ``X-Forwarded-For`` and confirm that the
+    calibre server logs the real address of the client for failed logins.
+
+.. note::
+
     If you have set up SSL for your main server, you should tell the calibre
     server to use basic authentication instead of digest authentication, as it
     is faster. To do so, pass the ``--auth-mode=basic`` option to

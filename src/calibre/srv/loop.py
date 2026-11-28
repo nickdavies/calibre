@@ -187,6 +187,13 @@ def is_local_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None)
     return getattr(ipv4_mapped, 'is_loopback', False)
 
 
+def is_trusted_for_writes(addr: IPAddress | None, opts: Options) -> bool:
+    "Whether un-authenticated requests from addr may make changes, see the local_write and trusted_ips options"
+    if opts.local_write and is_local_address(addr):
+        return True
+    return bool(opts.trusted_ips) and addr is not None and is_ip_trusted(addr, parsed_trusted_ips(opts.trusted_ips))
+
+
 class Connection:  # {{{
     def __init__(
         self,
@@ -211,9 +218,7 @@ class Connection:  # {{{
         except Exception:
             # In case addr is None, which can occasionally happen
             self.remote_addr = self.remote_port = self.parsed_remote_addr = None
-        self.is_trusted_ip = bool(self.opts.local_write and is_local_address(self.parsed_remote_addr))
-        if not self.is_trusted_ip and self.opts.trusted_ips and self.parsed_remote_addr is not None:
-            self.is_trusted_ip = is_ip_trusted(self.parsed_remote_addr, parsed_trusted_ips(self.opts.trusted_ips))
+        self.is_trusted_ip = is_trusted_for_writes(self.parsed_remote_addr, self.opts)
         self.orig_send_bufsize = self.send_bufsize = 4096
         self.tdir = tdir
         self.wait_for = READ
@@ -446,6 +451,7 @@ class ServerLoop:
         self.log: Log = log or ThreadSafeLog(level=ThreadSafeLog.DEBUG)
         self.jobs_manager = JobsManager(self.opts, self.log)
         self.access_log = access_log
+        parsed_trusted_ips(self.opts.trusted_proxies)  # raise BadIPSpec at startup
 
         ba = (self.opts.listen_on, int(self.opts.port))
         if not ba[0]:

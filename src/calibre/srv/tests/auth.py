@@ -441,6 +441,23 @@ class TestAuth(BaseTest):
             time.sleep(ban_for * 60 + 0.01)
             self.ae((http.client.OK, b'closed'), request())
 
+        # Behind a trusted proxy, clients are banned individually
+        r = router(prefer_basic_auth=True, ban_for=ban_for, ban_after=2)
+        with TestServer(r.dispatch, trusted_proxies='127.0.0.1,::1') as server:
+            conn = server.connect()
+
+            def proxied(client: str, un: str = 'testuser', pw: str = 'testpw') -> int:
+                conn.request('GET', '/closed', headers={'Authorization': b'Basic ' + as_base64_bytes(f'{un}:{pw}'), 'X-Forwarded-For': client})
+                r = conn.getresponse()
+                r.read()
+                return r.status
+
+            self.ae(http.client.UNAUTHORIZED, proxied('1.2.3.4', 'x', 'y'))
+            self.ae(http.client.UNAUTHORIZED, proxied('1.2.3.4', 'x', 'y'))
+            self.ae(http.client.FORBIDDEN, proxied('1.2.3.4'))
+            self.ae(http.client.FORBIDDEN, proxied('9.9.9.9, 1.2.3.4'))
+            self.ae(http.client.OK, proxied('5.6.7.8'))
+
     # }}}
 
     def test_android_auth_workaround(self) -> None:  # {{{

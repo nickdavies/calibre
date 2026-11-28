@@ -1498,12 +1498,13 @@ class ConfigWidget(ConfigWidgetBase):
                 )
                 self.tabs_widget.setCurrentWidget(self.users_tab)
                 return False
-        if settings['trusted_ips']:
-            try:
-                tuple(parse_trusted_ips(settings['trusted_ips']))
-            except Exception as e:
-                error_dialog(self, _('Invalid trusted IPs'), str(e), show=True)
-                return False
+        for name, title in (('trusted_ips', _('Invalid trusted IPs')), ('trusted_proxies', _('Invalid trusted proxies'))):
+            if settings[name]:
+                try:
+                    tuple(parse_trusted_ips(settings[name]))
+                except Exception as e:
+                    error_dialog(self, title, str(e), show=True)
+                    return False
 
         if not self.custom_list_tab.commit():
             return False

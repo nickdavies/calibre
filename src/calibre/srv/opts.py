@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         auth: bool
         local_write: bool
         trusted_ips: str | None
+        trusted_proxies: str | None
         userdb: str | None
         auth_mode: str
         ban_for: int
@@ -223,6 +224,23 @@ raw_options = (
         ' turning on this option means anyone connecting from the specified IP addresses'
         ' can make changes to your calibre libraries.'
     ),
+    _('Trusted reverse proxies'),
+    'trusted_proxies',
+    None,
+    _(
+        'If the server is behind one or more reverse proxies, set this to a comma separated'
+        ' list of their IP addresses or networks. For requests from these addresses, the'
+        ' address of the client is read from the X-Forwarded-For header that the proxies'
+        ' set, and is used for logging and for banning IP addresses with repeated login'
+        ' failures. Otherwise, all clients appear to have the address of the proxy. Only'
+        ' list proxies that you control, as anything that can connect from these addresses'
+        ' can claim any client address. List the addresses of the proxies themselves, not'
+        ' the networks their clients are on, as a client with a listed address can also claim'
+        ' any address. The proxies must replace X-Forwarded-For or append the address of their'
+        ' client to it, never pass on the header sent by the client unchanged. Requests'
+        ' forwarded by a proxy are only allowed to make changes without authentication if both'
+        ' the proxy and the client are allowed to.'
+    ),
     _('Path to user database'),
     'userdb',
     None,
@@ -321,6 +339,7 @@ class Options:
     auth: bool
     local_write: bool
     trusted_ips: str | None
+    trusted_proxies: str | None
     userdb: str | None
     auth_mode: str
     ban_for: int

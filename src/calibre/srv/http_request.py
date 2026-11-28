@@ -2,6 +2,7 @@
 # License: GPLv3 Copyright: 2015, Kovid Goyal <kovid at kovidgoyal.net>
 
 import http.client
+import ipaddress
 import re
 import reprlib
 from io import DEFAULT_BUFFER_SIZE, BytesIO
@@ -10,16 +11,16 @@ from typing import IO, TYPE_CHECKING
 from calibre import as_unicode, force_unicode
 from calibre.ptempfile import SpooledTemporaryFile
 from calibre.srv.errors import HTTPSimpleResponse
-from calibre.srv.loop import READ, WRITE, Connection
+from calibre.srv.loop import READ, WRITE, Connection, is_ip_trusted, is_trusted_for_writes, parsed_trusted_ips
 from calibre.srv.utils import HTTP1, HTTP11, Accumulator, MultiDict, connection_header_tokens, header_as_str
 from polyglot.builtins import error_message
 from polyglot.urllib import unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from calibre.srv.http_response import RequestData, StaticOutput
-    from calibre.srv.loop import ConnectionEvent
+    from calibre.srv.loop import ConnectionEvent, IPAddress, IPSpec
     from calibre.srv.utils import TranslatorCache
     from calibre.utils.speedups import ReadOnlyFileBuffer
 
@@ -266,6 +267,27 @@ def parse_content_length(values: Iterable[str | bytes]) -> int:
     return 0 if ans is None else ans
 
 
+def forwarded_client_address(peer: IPAddress, forwarded_for: Iterable[str | bytes], trusted_proxies: Sequence[IPSpec]) -> IPAddress | None:
+    """
+    Return the address of the client that a trusted proxy forwarded the
+    request for, or None if there is none. X-Forwarded-For is read from the
+    right, as entries to the left of the first untrusted address were sent by
+    the client and can be anything.
+    """
+    if not is_ip_trusted(peer, trusted_proxies):
+        return None
+    hops = [hop.strip() for value in forwarded_for for hop in header_as_str(value).split(',')]
+    client = None
+    for hop in reversed(hops):
+        try:
+            client = ipaddress.ip_address(hop)
+        except ValueError:
+            break
+        if not is_ip_trusted(client, trusted_proxies):
+            break
+    return getattr(client, 'ipv4_mapped', None) or client
+
+
 class HTTPRequest(Connection):
     request_handler: Callable[[RequestData], object] | None = None
     static_cache: dict[str, StaticOutput] | None = None
@@ -287,6 +309,8 @@ class HTTPRequest(Connection):
         self.max_header_line_size = int(1024 * self.opts.max_header_line_size)
         self.max_request_body_size = int(1024 * 1024 * self.opts.max_request_body_size)
         self.forwarded_for: str | bytes | None = None
+        self.client_addr: str | None = self.remote_addr
+        self.client_is_trusted_ip = self.is_trusted_ip
         self.request_original_uri: bytes | None = None
 
     def read(self, buf: IO[bytes], endpos: int) -> bool:
@@ -322,6 +346,8 @@ class HTTPRequest(Connection):
         self.method = self.request_line = None
         self.response_protocol = self.request_protocol = HTTP1
         self.forwarded_for = None
+        self.client_addr = self.remote_addr
+        self.client_is_trusted_ip = self.is_trusted_ip
         self.path = self.query = None
         self.close_after_response = False
         self.header_line_too_long_error_code = http.client.REQUEST_URI_TOO_LONG
@@ -424,10 +450,17 @@ class HTTPRequest(Connection):
                 f'The entity sent with the request exceeds the maximum allowed bytes ({self.max_request_body_size}).',
             )
 
+        self.forwarded_for = inheaders.get('X-Forwarded-For')
+        trusted_proxies = parsed_trusted_ips(self.opts.trusted_proxies)
+        if trusted_proxies and self.parsed_remote_addr is not None:
+            client = forwarded_client_address(self.parsed_remote_addr, inheaders.get('X-Forwarded-For', all=True), trusted_proxies)
+            if client is not None:
+                self.client_addr = str(client)
+                self.client_is_trusted_ip = self.is_trusted_ip and is_trusted_for_writes(client, self.opts)
+
         if inheaders.get('Expect', '').lower() == '100-continue':
             buf = BytesIO((HTTP11 + ' 100 Continue\r\n\r\n').encode('ascii'))
             return self.set_state(WRITE, self.write_continue, buf, inheaders, request_content_length, chunked_read)
-        self.forwarded_for = inheaders.get('X-Forwarded-For')
 
         self.read_request_body(inheaders, request_content_length, chunked_read)
 

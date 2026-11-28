@@ -179,6 +179,84 @@ class TestHTTP(BaseTest):
 
     # }}}
 
+    def test_forwarded_client_address(self) -> None:  # {{{
+        "Test finding the client address in X-Forwarded-For"
+        import ipaddress
+
+        from calibre.srv.http_request import forwarded_client_address
+        from calibre.srv.loop import parsed_trusted_ips
+
+        proxies = parsed_trusted_ips('10.0.0.1, 192.168.1.0/24, fd00::/8')
+
+        def test(peer: str, forwarded_for: tuple[str | bytes, ...], ans: str | None) -> None:
+            client = forwarded_client_address(ipaddress.ip_address(peer), forwarded_for, proxies)
+            self.ae(None if client is None else str(client), ans, f'{peer} {forwarded_for!r}')
+
+        test('10.0.0.1', ('1.2.3.4',), '1.2.3.4')
+        test('::ffff:10.0.0.1', ('1.2.3.4',), '1.2.3.4')
+        test('fd00::5', ('2001:db8::1',), '2001:db8::1')
+        test('10.0.0.1', ('::ffff:1.2.3.4',), '1.2.3.4')
+        test('10.0.0.1', (), None)
+        test('10.0.0.1', ('',), None)
+        test('10.0.0.1', ('not-an-ip',), None)
+        test('10.0.0.1', (b'\xff',), None)
+        # A peer that is not a trusted proxy can claim nothing
+        test('10.0.0.2', ('1.2.3.4',), None)
+        # Addresses the client sent, to the left of the first untrusted one, are ignored
+        test('10.0.0.1', ('5.6.7.8, 1.2.3.4',), '1.2.3.4')
+        test('10.0.0.1', ('5.6.7.8, 1.2.3.4, 192.168.1.7',), '1.2.3.4')
+        test('10.0.0.1', ('5.6.7.8', '1.2.3.4, 192.168.1.7'), '1.2.3.4')
+        test('10.0.0.1', ('5.6.7.8, garbage, 1.2.3.4',), '1.2.3.4')
+        # Reading stops at an entry that is not an address, leaving the last trusted proxy
+        test('10.0.0.1', ('1.2.3.4, garbage, 192.168.1.7',), '192.168.1.7')
+        test('10.0.0.1', ('192.168.1.8, 192.168.1.7',), '192.168.1.8')
+
+    # }}}
+
+    def test_trusted_proxies(self) -> None:  # {{{
+        "Test that the client address is used behind trusted proxies"
+        from calibre.srv.loop import BadIPSpec
+
+        def handler(data: RequestData) -> str:
+            data.read()
+            return f'{data.remote_addr} {data.is_trusted_ip}'
+
+        def client(server: TestServer, headers: dict[str, str], method: str = 'GET', body: str | None = None) -> str:
+            conn = server.connect()
+            conn.request(method, '/', body, headers=headers)
+            r = conn.getresponse()
+            self.ae(r.status, http.client.OK)
+            return r.read().decode('utf-8')
+
+        with TestServer(handler) as server:
+            peer = client(server, {})
+            self.ae(client(server, {'X-Forwarded-For': '1.2.3.4'}), peer)
+
+        with TestServer(handler, trusted_proxies='127.0.0.1,::1', trusted_ips='127.0.0.1,::1,1.2.3.4') as server:
+            self.ae(client(server, {}).split()[1], 'True')
+            self.ae(client(server, {'X-Forwarded-For': '1.2.3.4'}), '1.2.3.4 True')
+            self.ae(client(server, {'X-Forwarded-For': '::ffff:1.2.3.4'}), '1.2.3.4 True')
+            self.ae(client(server, {'X-Forwarded-For': '1.2.3.4', 'Expect': '100-continue'}, 'POST', 'body'), '1.2.3.4 True')
+            # Forwarded clients can only make changes if they are trusted themselves
+            self.ae(client(server, {'X-Forwarded-For': '5.6.7.8'}), '5.6.7.8 False')
+            # The client address is per request, as proxies reuse connections
+            conn = server.connect()
+            for ip, trusted in (('1.2.3.4', True), ('5.6.7.8', False), ('1.2.3.4', True)):
+                conn.request('GET', '/', headers={'X-Forwarded-For': ip})
+                r = conn.getresponse()
+                self.ae(r.read().decode('utf-8'), f'{ip} {trusted}')
+            conn.request('GET', '/')
+            self.ae(conn.getresponse().read().decode('utf-8'), client(server, {}))
+
+        with TestServer(handler, trusted_proxies='127.0.0.1,::1', local_write=True) as server:
+            self.ae(client(server, {}).split()[1], 'True')
+            self.ae(client(server, {'X-Forwarded-For': '127.0.0.1'}), '127.0.0.1 True')
+            self.ae(client(server, {'X-Forwarded-For': '1.2.3.4'}), '1.2.3.4 False')
+
+        self.assertRaises(BadIPSpec, TestServer, handler, trusted_proxies='not-an-ip')
+
+    # }}}
+
     def test_http_basic(self) -> None:  # {{{
         "Test basic HTTP protocol conformance"
         try:
